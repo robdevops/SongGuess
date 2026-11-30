@@ -1579,9 +1579,8 @@ func TestJudge(t *testing.T) {
 	c.song("2", dm(alice))
 	waitFor(t, c.s, "song 1", func() bool { g := c.s.games[chat]; return g != nil && g.Post != "" })
 	c.s.mu.Lock()
-	songs := slices.Clone(c.s.games[chat].Songs)
+	song := c.s.games[chat].Songs[0]
 	c.s.mu.Unlock()
-	song := songs[0]
 	c.reply("something misspelt", dm(bob))            // sent as 1: the model says right
 	c.reply(song.Title+" by "+song.Artist, dm(alice)) // fully right: not sent
 	c.reply(song.Title, dm(carol))                    // sent as 2: the model takes the title away, which stays, and adds the artist
@@ -1609,8 +1608,11 @@ func TestJudge(t *testing.T) {
 	}
 	// Song 2: every answer is fully right, so the model isn't asked.
 	waitFor(t, c.s, "song 2", func() bool { g := c.s.games[chat]; return g != nil && g.Current == 1 && g.Post != "" })
+	c.s.mu.Lock() // song 2 is added in the background, so it is read only once it is chosen
+	s2 := c.s.games[chat].Songs[1]
+	c.s.mu.Unlock()
 	for _, u := range []string{alice, bob, carol} {
-		c.reply(songs[1].Title+" by "+songs[1].Artist, dm(u))
+		c.reply(s2.Title+" by "+s2.Artist, dm(u))
 	}
 	clk.Advance(30*time.Second + settle)
 	waitFor(t, c.s, "the end", func() bool { g := c.s.games[chat]; return g == nil || g.Current >= 2 || g.Post == "" })
