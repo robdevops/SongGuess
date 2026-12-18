@@ -185,7 +185,7 @@ address, and nothing about the chat or its players.
 
 The clips and covers made ready for the next song are kept only in memory.
 
-`$SONGS_STATE_DIR/songs.log` (moved to `songs.log.1` past 4 MiB at start)
+Signalbot’s log (the addon writes no separate log file)
 records games started and ended, the number of songs, clip lengths, songs
 skipped and why (such as "a preview: status 404"), how many joined a
 lobby, how many songs the model kept as English, and how many players
