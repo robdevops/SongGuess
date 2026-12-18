@@ -15,7 +15,7 @@ import (
 // config is the game's settings, every one from a SONGS_ variable, the
 // only ones signalbot passes an addon called songs.
 type config struct {
-	StateDir string        // SONGS_STATE_DIR: where songs.json and the log are kept
+	StateDir string        // SONGS_STATE_DIR: where songs.json are kept
 	Songs    int           // SONGS_SONGS: a game's default number of songs
 	Time     time.Duration // SONGS_TIME: the time to answer each song
 	MemLimit int64         // SONGS_MEMLIMIT, in bytes
