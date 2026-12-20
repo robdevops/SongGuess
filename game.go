@@ -1122,6 +1122,10 @@ func (s *server) lobbyAction(c *addon.Context, action, id string) string {
 		s.beginLocked(g, now)
 		text = startingNow
 	case "cancel": // as /song stop in the lobby, with its words in the chat
+		if g.Buttons {
+			s.queue(addon.Op{Op: "buttons", Chat: g.Chat, Watch: g.ID, Text: clamp(intro(g), maxPost),
+				Buttons: [][]addon.Button{{{Label: "✖️", Data: "cancel:" + g.ID, Style: addon.ButtonDanger}}}})
+		}
 		s.callOffLocked(g, lobbyOff)
 		text = cancelled
 	case "wait":

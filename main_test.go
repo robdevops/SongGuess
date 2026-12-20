@@ -2987,7 +2987,9 @@ func TestPressCancel(t *testing.T) {
 		t.Errorf("press %q", got)
 	}
 	page := c.outbox("0")
-	if len(page.Ops) != 2 || page.Ops[0].Text != lobbyOff || page.Ops[1].Op != "unwatch" || page.Ops[1].Watch != id {
+	if len(page.Ops) != 3 || page.Ops[0].Op != "buttons" || page.Ops[0].Watch != id ||
+		!reflect.DeepEqual(page.Ops[0].Buttons, [][]addon.Button{{{Label: "✖️", Data: "cancel:" + id, Style: addon.ButtonDanger}}}) ||
+		page.Ops[1].Text != lobbyOff || page.Ops[2].Op != "unwatch" || page.Ops[2].Watch != id {
 		t.Fatalf("ops %+v", page)
 	}
 	c.s.mu.Lock()
