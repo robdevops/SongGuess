@@ -582,9 +582,11 @@ func words(r toolResult) string {
 	return strings.Join(parts, "\n")
 }
 
-// recorded is whether r records an answer; it asks for no reaction, as
-// reactions take from the chat's post budget.
-func recorded(r toolResult) bool { return words(r) == "Recorded." && r.Meta == nil }
+// recorded is whether r records an answer, with a 🎵 on it (the tests'
+// bot is on Signal).
+func recorded(r toolResult) bool {
+	return words(r) == "Recorded." && r.Meta != nil && r.Meta.React == "🎵"
+}
 
 const (
 	chat  = "c_one"
@@ -2159,6 +2161,41 @@ func TestWarnTelegram(t *testing.T) {
 				t.Fatalf("song 1's warning %+v", page)
 			}
 			checkWarnWith(t, page.Ops[0], s1.ID, tc.want)
+		})
+	}
+}
+
+// A counted answer gets 🎵, or 👌 on Telegram, which takes only some emoji
+// as reactions: the chat's network, as for the warning.
+func TestAnswerTelegram(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		networks []string
+		chat     string // the Context's network
+		want     string
+	}{
+		{"telegram", []string{"telegram"}, "", "👌"},
+		{"signal", []string{"signal"}, "", "🎵"},
+		{"a telegram chat", []string{"signal", "telegram"}, "telegram", "👌"},
+		{"a signal chat", []string{"telegram", "signal"}, "signal", "🎵"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+			d := newFakeDeezer(t)
+			c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+			c.initializeOn(true, false, tc.networks...)
+			ctx := from(clk, chat, alice)
+			ctx.Network = tc.chat
+			c.song("2", ctx)
+			c.note()
+			c.outbox("0")
+			c.ready()
+			clk.Advance(time.Second)
+			ctx = from(clk, chat, alice)
+			ctx.Network = tc.chat
+			if r := c.reply("no idea", ctx); words(r) != "Recorded." || r.Meta == nil || r.Meta.React != tc.want {
+				t.Fatalf("answer %q %+v, want %s", words(r), r.Meta, tc.want)
+			}
 		})
 	}
 }

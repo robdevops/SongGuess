@@ -892,8 +892,8 @@ func medal(rank int) string {
 // to the open song: only whether it named the title and the artist, never
 // what it said. A player's last answer before the deadline counts, by when
 // the bot got it: a new reply or an edit replaces an earlier answer.
-// A recorded answer gets no reaction: reactions take from the chat's post
-// budget, and a reveal post refused by it is lost.
+// A recorded answer gets a 🎵 (👌 on Telegram, see answerEmoji); reactions
+// have their own rate, so they never cost the game its reveal.
 func (s *server) answer(c *addon.Context, msg string) addon.Result {
 	if !fromChat(c) {
 		return addon.Text(noChat)
@@ -941,7 +941,16 @@ func (s *server) answer(c *addon.Context, msg string) addon.Result {
 	}
 	s.mu.Unlock()
 	s.save()
-	return addon.Text("Recorded.")
+	return addon.Result{Content: addon.Text("Recorded.").Content, Meta: &addon.ResultMeta{React: answerEmoji(s.network(c))}}
+}
+
+// answerEmoji is the reaction to a recorded answer on network: Telegram
+// takes only some emoji as reactions, and not 🎵, so there it is 👌.
+func answerEmoji(network string) string {
+	if network == "telegram" {
+		return "👌"
+	}
+	return "🎵"
 }
 
 // reacted is a reaction to the game's messages: in the lobby, a player

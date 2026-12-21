@@ -49,8 +49,9 @@ scoreboard.
   answer.
 - **Answer.** In a group, reply to the song's message. Name the title, the
   artist, or both, such as `Bohemian Rhapsody by Queen`. Your last answer
-  before time is up counts. In `/song games`, naming the game counts as the
-  title: with the bot's model, it plays only tracks whose title or artist
+  before time is up counts. The bot reacts 🎵 to each answer it counts
+  (👌 on Telegram, which has no 🎵 reaction). In `/song games`, naming
+  the game counts as the title: with the bot's model, it plays only tracks whose title or artist
   names their game, and the reveal names it (🎮).
 - **Points.** 10 for the title and 5 for the artist. The first player to
   get either gets 5 more, marked ⚡.
@@ -90,7 +91,8 @@ You need signalbot at `f6a3c5c` (branch `claude/busy-maxwell-jo5ojy`, or main on
 2. **Add it to the MCP servers file** (`MCP_CONFIG`). It must be called
    `songs`. `chats: ["all"]` plays in every group; list group IDs to
    limit it, and add `"dms": true` to play in DMs too. `react` is for
-   the ⏰ on each song with 5 seconds left. Keep the `model`
+   the 🎵 on a counted answer and the ⏰ on each song with 5 seconds left
+   (👌 and 😱 on Telegram). Keep the `model`
    permission: the bot's model judges the answers a stricter built-in
    match doesn't accept, and picks English songs. Without it, the built-in
    match alone judges.
