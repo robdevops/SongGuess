@@ -37,17 +37,17 @@ type server struct {
 	rand   *mrand.Rand
 
 	mu        sync.Mutex
-	games     map[string]*game              // by chat
-	timers    map[string]stopper            // each game's reveal, by chat
-	asks      map[string]stopper            // each game's next song, posted after the gap, by chat
-	warns     map[string]stopper            // each game's ⏰ on its open song, warnBefore its deadline, by chat
-	gap       time.Duration                 // between a song's reveal and the next song: gapTime, or 0 in most tests
-	starting  map[string]bool               // chats whose game is being set up
-	media     map[string]map[int]media      // the clips and covers made ready, by game, then song
-	preparing map[string]bool               // games whose next song is being made ready
-	gathering map[string]context.CancelFunc // games whose songs are being chosen, to stop it
-	scores    map[string][]score            // by chat, the last scoreDays days
-	played    map[string][]stamp            // by chat, the tracks of the last playedDays days
+	games     map[string]*game         // by chat
+	timers    map[string]stopper       // each game's reveal, by chat
+	asks      map[string]stopper       // each game's next song, posted after the gap, by chat
+	warns     map[string]stopper       // each game's ⏰ on its open song, warnBefore its deadline, by chat
+	gap       time.Duration            // between a song's reveal and the next song: gapTime, or 0 in most tests
+	starting  map[string]bool          // chats whose game is being set up
+	media     map[string]map[int]media // the clips and covers made ready, by game, then song
+	preparing map[string]bool          // games whose next song is being made ready
+	gathering map[string]*gatherRun    // games whose songs are being chosen, to stop it
+	scores    map[string][]score       // by chat, the last scoreDays days
+	played    map[string][]stamp       // by chat, the tracks of the last playedDays days
 
 	saveMu sync.Mutex // one save at a time, so the last one written is the newest
 }
@@ -64,7 +64,8 @@ type media struct {
 type game struct {
 	ID        string            `json:"id"` // also the watch's
 	Chat      string            `json:"chat"`
-	Starter   string            `json:"starter"` // who may end it
+	Network   string            `json:"network,omitempty"` // the chat's network, as the bot names it: "telegram", "signal"
+	Starter   string            `json:"starter"`           // who may end it
 	Genre     string            `json:"genre,omitempty"`
 	Count     int               `json:"count"`           // the songs it will play; fewer than asked if the chart runs out
 	Asked     int               `json:"asked,omitempty"` // the songs /song asked for
@@ -87,10 +88,19 @@ type game struct {
 	judging   bool              // the model is judging the open song's answers
 	Joined    []string          `json:"joined,omitempty"`   // who has joined
 	LastJoin  time.Time         `json:"lastJoin,omitempty"` // when the last player joined: the game starts lobbyWait after
-	CallOff   time.Time         `json:"callOff,omitempty"`  // when the lobby gives up with fewer than minPlayers
-	Seq       int               `json:"seq"`                // the answers recorded so far, to break ties
-	Points    map[string]int    `json:"points"`             // by player
-	Right     map[string]int    `json:"right"`              // songs with something right, by player
+	Extra     time.Duration     `json:"extra,omitempty"`    // the starter's extra wait, from ⏱ +30s or /song wait, added to lobbyWait
+	CallOff   time.Time         `json:"callOff,omitempty"`  // when the lobby gives up with fewer than minPlayers, or, with buttons, unstarted
+	// Buttons: its lobby shows buttons, so it has no countdown: the
+	// starter starts it, and may first toggle its songs (Asked) between
+	// the lobby's first number, BaseSongs, and double that.
+	Buttons   bool `json:"buttons,omitempty"`
+	BaseSongs int  `json:"baseSongs,omitempty"`
+	// The songs, and the clip length, its songs were chosen for.
+	Gathered     int            `json:"gathered,omitempty"`
+	GatheredClip time.Duration  `json:"gatheredClip,omitempty"`
+	Seq          int            `json:"seq"`    // the answers recorded so far, to break ties
+	Points       map[string]int `json:"points"` // by player
+	Right        map[string]int `json:"right"`  // songs with something right, by player
 }
 
 // answer is what one player's last answer to the open song got right, and
@@ -175,12 +185,12 @@ func newServer(cfg config, clk clock, rnd *mrand.Rand, client *http.Client, logg
 		starting:  map[string]bool{},
 		media:     map[string]map[int]media{},
 		preparing: map[string]bool{},
-		gathering: map[string]context.CancelFunc{},
+		gathering: map[string]*gatherRun{},
 		scores:    map[string][]score{},
 		played:    map[string][]stamp{},
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.srv = addon.New(addon.Config{Name: "songs", Title: "Songs", Version: "1", Tools: s.tools(), Now: clk.Now, Changed: s.save})
+	s.srv = addon.New(addon.Config{Name: "songs", Title: "Songs", Tools: s.tools(), Now: clk.Now, Changed: s.save})
 	var st saved
 	if _, err := s.doc.Load(&st); err != nil {
 		return nil, err

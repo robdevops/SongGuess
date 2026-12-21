@@ -202,6 +202,9 @@ func (s *server) prunePlayed(now time.Time) {
 // the bot's model decides, as Deezer doesn't say a track's language; without
 // it, or if it fails, only tracks whose title or artist is in a script other
 // than Latin are dropped. With SONGS_ANY_LANGUAGE, tracks as they are.
+// For games, the model keeps only video game music and names each track's
+// game, and only tracks whose title or artist names their game are kept,
+// with it, so naming the game is always a right answer.
 func (s *server) english(ctx context.Context, chat string, tracks []track, games bool) []track {
 	if s.cfg.Anyway && !games || len(tracks) == 0 {
 		return tracks
@@ -225,11 +228,15 @@ func (s *server) english(ctx context.Context, chat string, tracks []track, games
 	defer cancel()
 	prompt := `You know popular music. For each track below, decide whether its lyrics are sung mainly in English. An instrumental, or a song mainly in another language, is not. Reply with JSON only, no other text: {"english":[1,3]}, the ids of the English ones.`
 	if games {
-		prompt = `You know video game music. For each track below, decide whether it is music from a video game: a game's soundtrack, theme or score, or a song made for a game. Music from a film or TV show, or a song merely used in a trailer, is not. Instrumentals are fine; a song with lyrics must be sung mainly in English. Reply with JSON only, no other text: {"english":[1,3]}, the ids of the tracks that qualify.`
+		prompt = `You know video game music. For each track below, decide whether it is music from a video game: a game's soundtrack, theme or score, or a song made for a game. Music from a film or TV show, or a song merely used in a trailer, is not. Instrumentals are fine; a song with lyrics must be sung mainly in English. For each track that qualifies, name its game as players know it, as short as is still clear (Minecraft, Halo, Final Fantasy VII). Reply with JSON only, no other text: {"english":[{"id":1,"game":"Minecraft"},{"id":3,"game":"Halo"}]}, the tracks that qualify, by id, each with its game.`
+	}
+	tokens := judgeTokens
+	if games { // each kept track's reply names its game, so needs room
+		tokens = max(judgeTokens, 24*len(latin)+100)
 	}
 	res, err := s.srv.Sample(ctx, chat, addon.SampleRequest{
 		SystemPrompt: prompt,
-		MaxTokens:    judgeTokens, Temperature: &zero,
+		MaxTokens:    tokens, Temperature: &zero,
 		Messages: []addon.SampleMessage{{Role: "user", Content: addon.Content{Type: "text", Text: string(body)}}},
 	})
 	if err != nil {
@@ -239,20 +246,71 @@ func (s *server) english(ctx context.Context, chat string, tracks []track, games
 	text := res.Content.Text
 	i, j := strings.Index(text, "{"), strings.LastIndex(text, "}")
 	var r struct {
-		English []int `json:"english"`
+		English []json.RawMessage `json:"english"`
 	}
 	if i < 0 || j < i || json.Unmarshal([]byte(text[i:j+1]), &r) != nil {
 		s.log.Printf("choosing English songs failed, by script instead: no usable reply")
 		return latin
 	}
+	kept := map[int]string{} // by id: its game, if named
+	anyGame := false
+	for _, e := range r.English {
+		var id int
+		var named struct {
+			ID   int    `json:"id"`
+			Game string `json:"game"`
+		}
+		switch {
+		case json.Unmarshal(e, &id) == nil: // the reply as it was: ids alone
+			if _, ok := kept[id]; !ok {
+				kept[id] = ""
+			}
+		case json.Unmarshal(e, &named) == nil:
+			if game := strings.TrimSpace(named.Game); game != "" || kept[named.ID] == "" { // a repeat doesn't lose a game named
+				kept[named.ID] = game
+				anyGame = anyGame || game != ""
+			}
+		}
+	}
+	if games && len(kept) > 0 && !anyGame { // no game named: they can't be checked
+		s.log.Printf("choosing English songs failed, by script instead: no games named")
+		return latin
+	}
 	var out []track
 	for k, t := range latin {
-		if slices.Contains(r.English, k+1) {
-			out = append(out, t)
+		game, ok := kept[k+1]
+		if !ok {
+			continue
 		}
+		if games {
+			if !namesGame(t, game) {
+				continue
+			}
+			t.Game = game
+		}
+		out = append(out, t)
+	}
+	if games {
+		s.log.Printf("songs of video games named after their game: %d of %d", len(out), len(latin))
+		return out
 	}
 	s.log.Printf("songs in English: %d of %d", len(out), len(latin))
 	return out
+}
+
+// namesGame reports whether t's title or artist holds game's name, as
+// whole words, normalised: so naming the game is part of naming the song.
+func namesGame(t track, game string) bool {
+	g := normalize(game)
+	if g == "" {
+		return false
+	}
+	for _, s := range []string{t.Title, t.Short, t.Artist} {
+		if strings.Contains(" "+normalize(s)+" ", " "+g+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 // isLatin reports whether every letter of s is in the Latin script.
@@ -363,26 +421,30 @@ func (s *server) gather(ctx context.Context, chat string, src source, n int, len
 	return t, m, pool, ""
 }
 
+// gatherRun is one choosing of a game's songs, told apart from a later one.
+type gatherRun struct{ cancel context.CancelFunc }
+
 // gatherGame starts choosing g's songs in the background, for at most
 // prepMax, or until g ends or the server stops. s.mu is held.
 func (s *server) gatherGame(g *game) {
 	ctx, cancel := context.WithTimeout(s.ctx, prepMax)
 	s.stopGathering(g.ID)
-	s.gathering[g.ID] = cancel
+	run := &gatherRun{cancel}
+	s.gathering[g.ID] = run
 	chat, id, src, n, length := g.Chat, g.ID, g.source(), g.Asked, g.Clip
 	s.bg.Add(1)
 	go func() {
 		defer s.bg.Done()
 		defer cancel()
-		s.gathered(ctx, chat, id, src, n, length)
+		s.gathered(ctx, run, chat, id, src, n, length)
 	}()
 }
 
 // stopGathering stops choosing the songs of the game id, if it is. s.mu
 // is held.
 func (s *server) stopGathering(id string) {
-	if cancel := s.gathering[id]; cancel != nil {
-		cancel()
+	if run := s.gathering[id]; run != nil {
+		run.cancel()
 		delete(s.gathering, id)
 	}
 }
@@ -392,7 +454,7 @@ func (s *server) stopGathering(id string) {
 // lobby is over; if there are none, it calls the game off, saying why. A
 // game that ended meanwhile is left alone, and one the server stopped
 // during is chosen again after the restart.
-func (s *server) gathered(ctx context.Context, chat, id string, src source, n int, length time.Duration) {
+func (s *server) gathered(ctx context.Context, run *gatherRun, chat, id string, src source, n int, length time.Duration) {
 	var t track
 	var m media
 	var pool []track
@@ -405,7 +467,7 @@ func (s *server) gathered(ctx context.Context, chat, id string, src source, n in
 	}
 	s.mu.Lock()
 	g := s.games[chat]
-	if g == nil || g.ID != id || !g.Preparing {
+	if g == nil || g.ID != id || !g.Preparing || s.gathering[id] != run { // ended, or chosen again after a toggle
 		s.mu.Unlock()
 		return
 	}
@@ -419,6 +481,7 @@ func (s *server) gathered(ctx context.Context, chat, id string, src source, n in
 	}
 	g.Preparing = false
 	g.Songs, g.Pool, g.Count = []track{t}, pool, min(n, 1+len(pool))
+	g.Gathered, g.GatheredClip = n, length
 	s.media[id] = map[int]media{0: m}
 	s.log.Printf("game %s ready: %d songs", id, g.Count)
 	if !g.Lobby { // its players were waiting for the songs

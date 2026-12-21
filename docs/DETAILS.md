@@ -23,25 +23,42 @@ music, and holds no API key: Deezer's public API needs none.
   Classics, League of Legends), as Deezer's Films/Games chart is mostly film
   songs; with the `model` permission, the model also keeps only game music,
   instrumental or sung mainly in English, even with `SONGS_ANY_LANGUAGE`.
+  The model also names each track's game, and only tracks whose title or
+  artist holds that name (as answers are compared: case, accents,
+  punctuation and "the" aside) are played, so naming the game is always a
+  right answer: it counts as the title (10 points), in the fuzzy match
+  and for the model's judging, and the reveal names it, as in `🎮 Minecraft`.
+  Without the model, or if its reply can't be used, game names aren't
+  checked: tracks are kept as for other genres, and only their title and
+  artist count.
 - **Songs in English only**, unless `SONGS_ANY_LANGUAGE` is `true`. Deezer
   doesn't say a song's language, so when a game starts the bot's model
   picks the English ones from the chart; without the `model` permission,
   only songs titled in another script (such as Korean or Japanese) are
   left out.
-- **Joining.** Take the reaction back to leave the lobby. Those who
+- **Joining.** A press of ✅ and a reaction are the same join, each
+  player's own, saved alike. Taking a reaction back, or pressing ✅
+  again, leaves the lobby, however you joined; the starter may leave too,
+  and their ▶️ still counts as their join. The pop-ups read "You're in:
+  N ready." and "You're out: N ready.". Where the lobby has buttons, each join or leave
+  replaces its row (a `buttons` op), with the new count in ✅ and
+  ▶️ from 2 players. Those who
   joined are the players every song waits for; anyone may still answer.
   On Telegram the bot sees reactions only as the group's admin.
 - **Answering.** In a group, a reply to any of the game's messages counts
   for the song that is open. That works on every network, and on Telegram
   whatever the bot's privacy mode.
-- **Judging.** When a song ends, the bot's model judges every answer, the
-  title and the artist separately, as a friendly quiz host would:
-  misspellings, "wanna" for "want to", word order and the like are fine; a
-  different song, a list of guesses or unrelated chat isn't. The model
-  needs the addon block's `model` permission; without it, or if it fails, a
-  stricter built-in match decides: case, accents and punctuation don't
-  matter, one or two letters may be wrong, and a long reply listing guesses
-  names nothing.
+- **Judging.** A built-in match marks every answer, the title and the
+  artist separately: case, accents and punctuation don't matter, one or two
+  letters may be wrong, and a long reply listing guesses names nothing.
+  When a song ends, the answers it didn't find fully right (missing the
+  title or the artist) go to the bot's model, which judges them as a
+  friendly quiz host would: misspellings, "wanna" for "want to", word order
+  and the like are fine; a different song, a list of guesses or unrelated
+  chat isn't. The model can only add what the match missed, never take
+  away what it found; if every answer is fully right, it isn't asked. The
+  model needs the addon block's `model` permission; without it, or if it
+  fails, the built-in match's marks stand.
 - **Your last answer before time is up counts.** To change it, edit your
   reply, or reply again; a new reply replaces the old one, so give the title
   and the artist in the same one. Answers get no reaction.
@@ -156,10 +173,11 @@ phone number, account ID, group ID or, unless `names` is set, a display
 name; it writes players as `{u_…}` and the bot puts their names in.
 Replies are claimed by the bot, so they are never answered, sent to the
 model or kept in the chat's history. With the `model` permission, each
-song's answers (what players replied, without their names or pseudonyms),
-its title and its artist go to the bot's model to be judged, one request a
-song; and when a game starts, the titles and artists of the chart's
-tracks, to keep English music, one request. Both are charged to
+song's answers that the built-in match doesn't fully accept (what players
+replied, without their names or pseudonyms), its title and its artist go
+to the bot's model to be judged, at most one request a song; and when a
+game starts, the titles and artists of the chart's tracks, to keep
+English music, one request. Both are charged to
 the chat's daily budget.
 
 Deezer sees the game's requests: the genre asked for, from the bot's
@@ -228,10 +246,34 @@ their cancellation, and the outbox the bot reads. The game adds:
   last, the results follow as a new post, then an `unwatch`. `/song end`
   (or `stop`) answers with the open song's reveal and the results itself
   and queues only the `unwatch`; in the lobby it calls the game off. A
-  lobby called off for want of players posts why, then an `unwatch`.
+  lobby called off for want of players (or, with buttons, unstarted after
+  15 minutes) posts why, then an `unwatch`.
+- Where the bot offers `buttons`, the lobby's answer has one row,
+  `onPress: "song_press"`: `✅ N` (Ready, `ready:<id>`, anyone's, a toggle),
+  `Songs: N` (`t1:<id>`), `▶️` (Start, `start:<id>`, shown from 2
+  players) and `✖️` (Cancel, `cancel:<id>`), `<id>` the watch's; an
+  older lobby's `Clip` toggle (`t2:<id>`) answers "That button is gone."
+  and changes nothing. The lobby then has no countdown: only ▶️ or
+  `/song start` starts it, and `/song wait` (or an older lobby's
+  `wait:<id>`) says there's none. The `Songs` toggle switches between the
+  number the lobby opened with and double it, capped at 10 (one mode if
+  already there); a toggle saves the game and, if the songs already
+  chosen were chosen for fewer, or are
+  still being chosen, chooses them again in the background. Every change
+  of the players or a toggle queues
+  `{"op": "buttons", "chat": <chat>, "watch": <id>, "buttons": [[…]]}`
+  with the new row (signalbot `f6a3c5c` or newer; elsewhere a no-op); a
+  toggle's op also carries `"text"`, the intro rewritten for the new
+  number of songs, which replaces the lobby message's text (signalbot
+  `2173af6` or newer). The
+  watch runs long enough for double the songs, chosen again at the
+  lobby's last moment.
 - 5 seconds before a song's deadline, the game queues
   `{"op": "react", "chat": <chat>, "post": <the song's post's op ID>, "emoji": "⏰"}`:
   a reaction to its own post, by the op ID, in place of a context's `ref`.
+  On Telegram, which takes only some emoji as reactions, the emoji is 😱:
+  the game keeps the chat's network from when it started (the context's
+  `network` when the bot is on several, else the bot's).
   It needs the `react` permission and signalbot `c755fc7` (branch
   `claude/mcp-addons-geoguess`, or main once it's merged) or newer; an
   unknown post fails the op, with no retry. There's no ⏰ on a song that

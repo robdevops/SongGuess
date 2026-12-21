@@ -10,29 +10,52 @@ scoreboard.
 /song                  SONGS_SONGS songs (5 by default) from Deezer's chart of all genres
 /song rock             from a genre's chart: Deezer's genre names, without "Music", such as pop, rock, rap, hip hop, latin, games
 /song 80s              a decade's hits, from Deezer's editors' playlists: 60s, 70s, 80s, 90s, 2000s, 2010s, 2020s
-/song pop 10s 3        with a clip length (1s to 25s) and a number of songs (1 to 10), at the end, in either order
+/song pop 10s 3        with a clip length (1s to 30s) and a number of songs (1 to 10), at the end, in either order
 /song help             every command, with the defaults in use
 /song genres           list Deezer's genres and the decades; an unknown genre lists some genres too
-/song end, /song stop  finish now: the open song's reveal and the results (only the player who started it)
+/song start            in a group's lobby, start now, once 2 have joined (only the player who started it; counts as their join)
+/song wait             on Signal, in a group's lobby, wait 30 seconds longer each time, up to the 15-minute call-off (only the player who started it)
+/song end, /song stop  finish now: the open song's reveal and the results, or call off the lobby (only the player who started it)
 /song scores           this chat's totals over the last 7 days
 ```
 
 ## How to play
 
-- **Join.** In a group, react to the lobby message with any emoji. The
-  player who starts it must react too. The game starts 30 seconds after
-  the last player joins, once there are at least 2. It is called off if
-  fewer than 2 have joined after 15 minutes. The songs are chosen while
-  players join; if that takes longer, the bot says it's getting them ready.
+- **Join.** In a group, press ✅ under the lobby message on
+  Telegram, Discord and Slack, or react to it with any emoji (on Signal,
+  the only way). Each player joins for themselves; the player who starts
+  it must join too. On Signal the game starts 30 seconds after the last
+  player joins, once there are at least 2; it is called off if fewer
+  than 2 have joined after 15 minutes. The songs are chosen while players
+  join; if that takes longer, the bot says it's getting them ready.
+- **Lobby buttons.** Where the bot's network shows buttons (Telegram,
+  Discord, Slack), the lobby message has one row:
+  `✅ N` · `Songs: N` · `▶️` · `✖️`.
+  Press ✅ to join: it's anyone's, and shows how many are ready (a
+  pop-up says "You're in: N ready."). It toggles: press it again to
+  leave before the game starts ("You're out: N ready."). The rest are the player who
+  started it's: `Songs` switches between what the game was opened with
+  (`SONGS_SONGS`, or what `/song` was typed with) and double that, up to
+  10 songs (at the most already, a press says "Already the most."); the
+  clip length stays what `/song` was typed with (5s by default). The starter
+  presses ▶️ when everyone's in: it appears once 2 have joined and starts
+  the game (the press counts as their join); ✖️ calls it off.
+  There's no countdown: the game starts only with ▶️ (or
+  `/song start`), and the lobby is called off after 15 minutes if it
+  hasn't. Anyone else pressing the starter's buttons gets a pop-up saying
+  only the starter can. On Signal, type `/song start`, `/song stop` and
+  `/song wait` instead.
 - **DMs.** There is no lobby: the game starts at once. Any message is an
   answer.
 - **Answer.** In a group, reply to the song's message. Name the title, the
   artist, or both, such as `Bohemian Rhapsody by Queen`. Your last answer
-  before time is up counts.
+  before time is up counts. In `/song games`, naming the game counts as the
+  title: with the bot's model, it plays only tracks whose title or artist
+  names their game, and the reveal names it (🎮).
 - **Points.** 10 for the title and 5 for the artist. The first player to
   get either gets 5 more, marked ⚡.
 - **Early end.** A song ends as soon as every player has answered.
-- **Hurry.** The bot reacts ⏰ to the song with 5 seconds left.
+- **Hurry.** The bot reacts ⏰ to the song with 5 seconds left (😱 on Telegram, which takes only some emoji as reactions).
 - **No repeats.** A song played in a chat isn't played there again for 30
   days.
 - **After the game.** For an hour, a reply to one of its messages gets
@@ -42,7 +65,7 @@ By default the songs are sung mainly in English, as the bot's model judges.
 
 ## Quick start
 
-You need signalbot at `c755fc7` (branch `claude/mcp-addons-geoguess`, or main once it's merged) or newer (for the ⏰ reaction to its own post), and Go 1.27 or newer.
+You need signalbot at `f6a3c5c` (branch `claude/busy-maxwell-jo5ojy`, or main once it's merged) or newer (for the lobby's buttons and their updates; `c755fc7` or newer for the ⏰ reaction to its own post), and Go 1.27 or newer.
 
 1. **Build it:**
 
@@ -68,8 +91,9 @@ You need signalbot at `c755fc7` (branch `claude/mcp-addons-geoguess`, or main on
    `songs`. `chats: ["all"]` plays in every group; list group IDs to
    limit it, and add `"dms": true` to play in DMs too. `react` is for
    the ⏰ on each song with 5 seconds left. Keep the `model`
-   permission: the bot's model judges the answers and picks English
-   songs. Without it, a stricter built-in match judges.
+   permission: the bot's model judges the answers a stricter built-in
+   match doesn't accept, and picks English songs. Without it, the built-in
+   match alone judges.
 
    ```jsonc
    "songs": {
@@ -94,7 +118,8 @@ notes are in [docs/DETAILS.md](docs/DETAILS.md#settings-in-full).
 The songs, covers and previews come from Deezer's public API, with thanks
 to [Deezer](https://www.deezer.com). Whether posting clips fits Deezer's
 API terms is for the bot's operator to check. With the `model` permission,
-answers, titles and artists go to the bot's model, without names. The game
+answers the built-in match doesn't fully accept, with their songs' titles
+and artists, go to the bot's model, without names. The game
 never logs names or message text.
 
 More: [docs/DETAILS.md](docs/DETAILS.md)

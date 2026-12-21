@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -453,7 +455,18 @@ func (c *client) initialize(replies bool) {
 // bot at signalbot fe51891 does.
 func (c *client) initializeWith(replies, reactions bool) {
 	c.t.Helper()
-	caps := map[string]any{"experimental": map[string]any{vendor + "addon": map[string]any{"version": 1, "network": "signal", "watchReplies": replies, "watchReactions": reactions}}}
+	c.initializeOn(replies, reactions, "signal")
+}
+
+// initializeOn is initializeWith from a bot on networks, the first its
+// own; on more than one it names them all.
+func (c *client) initializeOn(replies, reactions bool, networks ...string) {
+	c.t.Helper()
+	capability := map[string]any{"version": 1, "network": networks[0], "watchReplies": replies, "watchReactions": reactions}
+	if len(networks) > 1 {
+		capability["networks"] = networks
+	}
+	caps := map[string]any{"experimental": map[string]any{vendor + "addon": capability}}
 	var init initializeResult
 	c.result("initialize", map[string]any{
 		"protocolVersion": protocolVersion, "clientInfo": map[string]string{"name": "signalbot", "version": "1"},
@@ -472,6 +485,9 @@ func from(clk clock, chat, user string) callContext {
 // tool calls a tool as the bot does, with the message's context in _meta.
 func (c *client) tool(name string, args map[string]string, ctx callContext) toolResult {
 	c.t.Helper()
+	if ctx.Network == "" { // a bot on one network: its chats show buttons if it does
+		ctx.Buttons = c.s.srv.Buttons()
+	}
 	var r toolResult
 	c.result("tools/call", map[string]any{
 		"name": name, "arguments": args,
@@ -574,6 +590,7 @@ const (
 	chat  = "c_one"
 	alice = "u_alice"
 	bob   = "u_bob"
+	carol = "u_carol"
 )
 
 // begin is a fake clock, a fake Deezer, a server and a client, with the
@@ -629,7 +646,7 @@ func TestInitializeAndTools(t *testing.T) {
 			t.Errorf("tool %+v", tl)
 		}
 	}
-	if !slices.Equal(names, []string{"song", "song_answer"}) {
+	if !slices.Equal(names, []string{"song", "song_answer", "song_press"}) {
 		t.Errorf("tools %v", names)
 	}
 	if r := c.request("tools/call", map[string]any{"name": "nope"}); r.Error == nil || r.Error.Code != codeInvalidParams {
@@ -1147,13 +1164,13 @@ func TestArgs(t *testing.T) {
 		"11":        badCount,
 		"0":         badCount,
 		"rock 20":   badCount,
-		"30s":       badClip,
+		"31s":       badClip,
 		"0s":        badClip,
 		"rock 2.5s": badClip,
 		"polka":     "I don't know that genre. Try one of: pop, rock, rap/hip hop, r&b, games, or /song genres for them all.",
 		"genres":    "🎵 **Genres:** pop, rock, rap/hip hop, r&b, games.\n**Decades:** 60s, 70s, 80s, 90s, 2000s, 2010s, 2020s.\nPlay one with, say, /song rock or /song 80s; plain /song plays the main chart.",
 		"GENRE":     "🎵 **Genres:** pop, rock, rap/hip hop, r&b, games.\n**Decades:** 60s, 70s, 80s, 90s, 2000s, 2010s, 2020s.\nPlay one with, say, /song rock or /song 80s; plain /song plays the main chart.",
-		"help":      c.s.helpText(),
+		"help":      c.s.helpText(false),
 	} {
 		if got := words(c.song(args, from(clk, chat, alice))); got != want {
 			t.Errorf("%q: %q", args, got)
@@ -1402,7 +1419,7 @@ func TestFewerThanAsked(t *testing.T) {
 func TestHelp(t *testing.T) {
 	clk, c, _, _ := begin(t)
 	got := words(c.song("help", from(clk, chat, alice)))
-	for _, want := range []string{"/song [genre or decade] [clip length] [rounds]", "/song 80s 10s 3", "/song genres", "/song end", "/song scores", "Title 10 pts"} {
+	for _, want := range []string{"/song [genre or decade] [clip length] [rounds]", "/song 80s 10s 3", "/song genres", "/song start", "/song wait", "/song end", "/song scores", "Title 10 pts"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("help lacks %q:\n%s", want, got)
 		}
@@ -1530,10 +1547,11 @@ func TestDMEndsEarly(t *testing.T) {
 	}
 }
 
-// With the bot's model, the model judges each answer at the reveal: its
-// verdicts replace the fuzzy match's, both ways; the answers it gets are
-// numbered in the order sent; without a usable reply, the fuzzy match
-// stands.
+// With the bot's model, the model judges at the reveal only the answers
+// the fuzzy match did not find fully right, numbered from 1 in the order
+// sent, and can only add to the fuzzy match's marks, never take one away;
+// unknown ids are ignored; a song whose answers are all fully right makes
+// no request; without a usable reply, the fuzzy match stands.
 func TestJudge(t *testing.T) {
 	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
 	logs := &syncBuffer{}
@@ -1541,7 +1559,7 @@ func TestJudge(t *testing.T) {
 	c := connect(t, testServer(t, t.TempDir(), clk, logs, d.srv.URL))
 	var mu sync.Mutex
 	var asked []string
-	reply := `{"answers":[{"id":1,"title":true,"artist":true},{"id":2,"title":false,"artist":false}]}`
+	reply := `{"answers":[{"id":1,"title":true,"artist":true},{"id":2,"title":false,"artist":true},{"id":3,"title":true,"artist":true}]}`
 	c.judge = func(params json.RawMessage) string {
 		var p sampleRequest
 		json.Unmarshal(params, &p)
@@ -1563,13 +1581,14 @@ func TestJudge(t *testing.T) {
 	c.s.mu.Lock()
 	song := c.s.games[chat].Songs[0]
 	c.s.mu.Unlock()
-	c.reply("something misspelt", dm(bob))            // the model says right
-	c.reply(song.Title+" by "+song.Artist, dm(alice)) // the fuzzy match says right; the model, wrong
+	c.reply("something misspelt", dm(bob))            // sent as 1: the model says right
+	c.reply(song.Title+" by "+song.Artist, dm(alice)) // fully right: not sent
+	c.reply(song.Title, dm(carol))                    // sent as 2: the model takes the title away, which stays, and adds the artist
 	clk.Advance(settle)
 	waitFor(t, c.s, "the reveal", func() bool { g := c.s.games[chat]; return g == nil || g.Current == 1 })
 	mu.Lock()
-	if len(asked) != 1 || !strings.Contains(asked[0], `"answers":[{"id":1,"text":"something misspelt"},{"id":2,"text":"`) {
-		t.Errorf("asked %q", asked)
+	if want := `"answers":[{"id":1,"text":"something misspelt"},{"id":2,"text":` + strconv.Quote(song.Title) + `}]`; len(asked) != 1 || !strings.Contains(asked[0], want) || strings.Contains(asked[0], " by ") || strings.Contains(asked[0], `"game"`) {
+		t.Errorf("asked %q, want %s", asked, want)
 	}
 	mu.Unlock()
 	page := c.outbox("0")
@@ -1579,7 +1598,7 @@ func TestJudge(t *testing.T) {
 			reveal = o.Text
 		}
 	}
-	if !strings.Contains(reveal, "Title: {u_bob} ⚡") || !strings.Contains(reveal, "Artist: {u_bob}") || strings.Contains(reveal, "{u_alice}") {
+	if !strings.Contains(reveal, "Title: {u_bob} ⚡, {u_alice}, {u_carol}") || !strings.Contains(reveal, "Artist: {u_bob}, {u_alice}, {u_carol}") || strings.Contains(reveal, "🎮") {
 		t.Errorf("reveal %q", reveal)
 	}
 	for _, secret := range []string{"misspelt", song.Title} {
@@ -1587,11 +1606,39 @@ func TestJudge(t *testing.T) {
 			t.Errorf("the log holds %q", secret)
 		}
 	}
-	if v, err := parseVerdicts("```json\n" + reply + "\n```"); err != nil || len(v) != 2 || !v[0].Artist {
+	// Song 2: every answer is fully right, so the model isn't asked.
+	waitFor(t, c.s, "song 2", func() bool { g := c.s.games[chat]; return g != nil && g.Current == 1 && g.Post != "" })
+	c.s.mu.Lock() // song 2 is added in the background, so it is read only once it is chosen
+	s2 := c.s.games[chat].Songs[1]
+	c.s.mu.Unlock()
+	for _, u := range []string{alice, bob, carol} {
+		c.reply(s2.Title+" by "+s2.Artist, dm(u))
+	}
+	clk.Advance(30*time.Second + settle)
+	waitFor(t, c.s, "the end", func() bool { g := c.s.games[chat]; return g == nil || g.Current >= 2 || g.Post == "" })
+	mu.Lock()
+	if len(asked) != 1 {
+		t.Errorf("song 2 asked the model: %q", asked[1:])
+	}
+	mu.Unlock()
+	if v, err := parseVerdicts("```json\n" + reply + "\n```"); err != nil || len(v) != 3 || !v[0].Artist {
 		t.Errorf("parseVerdicts %v %v", v, err)
 	}
 	if _, err := parseVerdicts("sure!"); err == nil {
 		t.Error("no JSON parsed")
+	}
+}
+
+// unsure leaves out fully right answers, and keeps the order sent.
+func TestUnsure(t *testing.T) {
+	g := &game{Answers: map[string]answer{
+		alice: {Seq: 3, Title: true},
+		bob:   {Seq: 1, Title: true, Artist: true},
+		carol: {Seq: 2},
+		"u_d": {Seq: 4, Artist: true},
+	}}
+	if got := unsure(g); !slices.Equal(got, []string{carol, alice, "u_d"}) {
+		t.Errorf("unsure %v", got)
 	}
 }
 
@@ -1679,6 +1726,143 @@ func TestGamesSource(t *testing.T) {
 	}
 	if !slices.Contains(d.fetched(), "/playlist/4380597982/tracks?limit=100") || slices.Contains(d.fetched(), "/chart/173/tracks?limit=100") {
 		t.Errorf("requests %v", d.fetched())
+	}
+}
+
+// gameTracks are video game tracks: two name their game, two don't.
+var gameTracks = []track{
+	{ID: 301, Title: "Halo Theme", Artist: "Martin O'Donnell"},
+	{ID: 302, Title: "Sweden", Artist: "C418"},
+	{ID: 303, Title: "Minecraft (Main Theme)", Short: "Minecraft", Artist: "C418"},
+	{ID: 304, Title: "Song of Storms", Artist: "Koji Kondo"},
+}
+
+// gameOf is the fake model's game for each of gameTracks.
+var gameOf = map[string]string{"Halo Theme": "Halo", "Sweden": "Minecraft", "Minecraft (Main Theme)": "Minecraft", "Song of Storms": "The Legend of Zelda: Ocarina of Time"}
+
+// With the model, /song games keeps only tracks whose title or artist
+// names their game, which the model names; the game counts as the title,
+// the judge is told it, and the reveal names it.
+func TestGamesNamed(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	logs := &syncBuffer{}
+	d := newFakeDeezer(t)
+	d.mu.Lock()
+	d.charts["pl4380597982"] = gameTracks
+	d.mu.Unlock()
+	c := connect(t, testServer(t, t.TempDir(), clk, logs, d.srv.URL))
+	var mu sync.Mutex
+	var asked []string
+	c.judge = func(params json.RawMessage) string {
+		var p sampleRequest
+		json.Unmarshal(params, &p)
+		if strings.Contains(p.SystemPrompt, "video game music") { // choosing the songs: each with its game
+			var items []struct {
+				ID    int    `json:"id"`
+				Title string `json:"title"`
+			}
+			json.Unmarshal([]byte(p.Messages[0].Content.Text), &items)
+			var out []map[string]any
+			for _, it := range items {
+				out = append(out, map[string]any{"id": it.ID, "game": gameOf[it.Title]})
+			}
+			b, _ := json.Marshal(map[string]any{"english": out})
+			return string(b)
+		}
+		mu.Lock()
+		asked = append(asked, p.Messages[0].Content.Text)
+		mu.Unlock()
+		return `{"answers":[{"id":1,"title":true,"artist":false}]}`
+	}
+	caps := map[string]any{"experimental": map[string]any{vendor + "addon": map[string]any{"version": 1, "watchReplies": true}}, "sampling": map[string]any{}}
+	c.result("initialize", map[string]any{"protocolVersion": protocolVersion, "capabilities": caps}, new(initializeResult))
+	c.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	c.result("resources/subscribe", uriParams{outboxURI}, new(struct{}))
+	dm := from(clk, chat, alice)
+	dm.Group = false
+	c.song("games 2", dm)
+	waitFor(t, c.s, "song 1", func() bool { g := c.s.games[chat]; return g != nil && g.Post != "" })
+	c.s.mu.Lock()
+	g := c.s.games[chat]
+	var ids []int64
+	for _, s := range append(slices.Clone(g.Songs), g.Pool...) {
+		ids = append(ids, s.ID)
+		if s.Game != gameOf[s.Title] {
+			t.Errorf("%s: game %q", s.Title, s.Game)
+		}
+	}
+	song := g.Songs[0]
+	c.s.mu.Unlock()
+	if len(ids) == 0 || slices.ContainsFunc(ids, func(id int64) bool { return id != 301 && id != 303 }) {
+		t.Errorf("songs %v", ids)
+	}
+	if !strings.Contains(logs.String(), "songs of video games named after their game: 2 of 4") {
+		t.Errorf("log %q", logs.String())
+	}
+	c.reply(song.Game, dm)
+	clk.Advance(settle)
+	waitFor(t, c.s, "the reveal", func() bool { g := c.s.games[chat]; return g == nil || g.Current == 1 })
+	mu.Lock()
+	if len(asked) != 1 || !strings.Contains(asked[0], `"game":"`+song.Game+`"`) {
+		t.Errorf("asked %q", asked)
+	}
+	mu.Unlock()
+	var reveal string
+	for _, o := range c.outbox("0").Ops {
+		if o.ReplyTo != "" {
+			reveal = o.Text
+		}
+	}
+	if !strings.Contains(reveal, "— "+song.Artist+" · 🎮 "+song.Game+"\n") || !strings.Contains(reveal, "Title: {u_alice} ⚡") {
+		t.Errorf("reveal %q", reveal)
+	}
+	for _, secret := range []string{"Sweden", "Halo Theme"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("the log holds %q", secret)
+		}
+	}
+}
+
+// A game's name scores the title, without the model too; a track without
+// a game is marked as before; saved tracks keep their game, and ones saved
+// before games had one load.
+func TestGameAnswers(t *testing.T) {
+	sweden := track{Title: "Sweden", Artist: "C418", Game: "Minecraft"}
+	if title, artist := mark("minecraft", sweden); !title || artist {
+		t.Errorf("the game: %v %v", title, artist)
+	}
+	if title, artist := mark("minecraft by c418", sweden); !title || !artist {
+		t.Errorf("the game and artist: %v %v", title, artist)
+	}
+	dragonborn := track{Title: "Dragonborn", Artist: "Jeremy Soule", Game: "The Elder Scrolls V: Skyrim"}
+	if title, artist := mark("dragonborn halo zelda mario sonic tetris doom jeremy soule", dragonborn); title || artist {
+		t.Errorf("a list of guesses, with a long game: %v %v", title, artist)
+	}
+	if title, artist := mark("elder scrolls skyrim by jeremy soule", dragonborn); !title || !artist {
+		t.Errorf("a long game and artist: %v %v", title, artist)
+	}
+	sweden.Game = ""
+	if title, _ := mark("minecraft", sweden); title {
+		t.Error("a game without one")
+	}
+	if got := titleNames(sweden); !slices.Equal(got, []string{"Sweden"}) {
+		t.Errorf("titleNames %v", got)
+	}
+	g := &game{Songs: []track{sweden}, Answers: map[string]answer{alice: {Text: "x"}}}
+	if req := judgeRequest(g, []string{alice}); strings.Contains(req.Messages[0].Content.Text, `"game"`) {
+		t.Errorf("a game in %s", req.Messages[0].Content.Text)
+	}
+	var old track
+	if err := json.Unmarshal([]byte(`{"id":1,"title":"Sweden","artist":"C418","preview":"p"}`), &old); err != nil || old.Game != "" || old.Title != "Sweden" {
+		t.Errorf("old track %+v %v", old, err)
+	}
+	b, _ := json.Marshal(track{ID: 1, Title: "Sweden", Game: "Minecraft"})
+	var back track
+	if json.Unmarshal(b, &back); back.Game != "Minecraft" {
+		t.Errorf("round trip %s", b)
+	}
+	if b, _ := json.Marshal(old); strings.Contains(string(b), "game") {
+		t.Errorf("no game saved as %s", b)
 	}
 }
 
@@ -1924,8 +2108,58 @@ func TestNoLobbyChoosesFirst(t *testing.T) {
 // checkWarn checks that op reacts ⏰ to the post with the op ID post.
 func checkWarn(t *testing.T, op outboxOp, post string) {
 	t.Helper()
-	if op.Op != "react" || op.Chat != chat || op.Post != post || post == "" || op.Emoji != "⏰" || op.Ref != "" || op.Text != "" {
-		t.Errorf("⏰ %+v, want on %s", op, post)
+	checkWarnWith(t, op, post, "⏰")
+}
+
+// checkWarnWith is checkWarn with the reaction emoji.
+func checkWarnWith(t *testing.T, op outboxOp, post, emoji string) {
+	t.Helper()
+	if op.Op != "react" || op.Chat != chat || op.Post != post || post == "" || op.Emoji != emoji || op.Ref != "" || op.Text != "" {
+		t.Errorf("%s %+v, want on %s", emoji, op, post)
+	}
+}
+
+// Telegram takes only some emoji as reactions, and not ⏰: there the
+// warning is 😱. The chat's network is its Context's when the bot is on
+// several, else the bot's.
+func TestWarnTelegram(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		networks []string
+		chat     string // the Context's network
+		want     string
+	}{
+		{"telegram", []string{"telegram"}, "", "😱"},
+		{"signal", []string{"signal"}, "", "⏰"},
+		{"a telegram chat", []string{"signal", "telegram"}, "telegram", "😱"},
+		{"a signal chat", []string{"telegram", "signal"}, "signal", "⏰"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+			d := newFakeDeezer(t)
+			c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+			c.initializeOn(true, false, tc.networks...)
+			ctx := from(clk, chat, alice)
+			ctx.Network = tc.chat
+			c.song("2", ctx)
+			c.note()
+			page := c.outbox("0")
+			s1 := page.Ops[0]
+			c.ready()
+			c.s.mu.Lock()
+			network := c.s.games[chat].Network
+			c.s.mu.Unlock()
+			if want := cmp.Or(tc.chat, tc.networks[0]); network != want {
+				t.Errorf("the game's network %q, want %q", network, want)
+			}
+			clk.Advance(25 * time.Second)
+			c.note()
+			page = c.outbox(page.Cursor)
+			if len(page.Ops) != 1 {
+				t.Fatalf("song 1's warning %+v", page)
+			}
+			checkWarnWith(t, page.Ops[0], s1.ID, tc.want)
+		})
 	}
 }
 
@@ -2102,5 +2336,934 @@ func TestWarnShort(t *testing.T) {
 	clk.Advance(warnMin - time.Second - warnBefore)
 	if p := c.outbox(page.Cursor); len(p.Ops) != 0 {
 		t.Errorf("ops on a 9s song: %+v", p)
+	}
+}
+
+// initializeButtons is the handshake of a bot whose network shows
+// buttons, with reply and reaction watches.
+func (c *client) initializeButtons() {
+	c.t.Helper()
+	caps := map[string]any{"experimental": map[string]any{vendor + "addon": map[string]any{"version": 1, "network": "telegram", "watchReplies": true, "watchReactions": true, "buttons": true}}}
+	c.result("initialize", map[string]any{"protocolVersion": protocolVersion, "capabilities": caps}, new(initializeResult))
+	c.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	c.result("resources/subscribe", uriParams{outboxURI}, new(struct{}))
+}
+
+// press is a press of the button with data, as the bot passes it.
+func (c *client) press(data string, ctx callContext) string {
+	c.t.Helper()
+	return words(c.tool("song_press", map[string]string{"press": data}, ctx))
+}
+
+// buttonLobby is a server whose bot shows buttons, with a lobby opened by
+// alice in chat, its songs chosen; it returns the intro too.
+func buttonLobby(t *testing.T, block bool) (*fakeClock, *client, *fakeDeezer, *syncBuffer, toolResult) {
+	t.Helper()
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	logs := &syncBuffer{}
+	d := newFakeDeezer(t)
+	if block {
+		d.block()
+	}
+	c := connect(t, testServer(t, t.TempDir(), clk, logs, d.srv.URL))
+	c.initializeButtons()
+	r := c.song("2", from(clk, chat, alice))
+	if !block {
+		c.ready()
+	}
+	return clk, c, d, logs, r
+}
+
+// songPosts are the posts with a clip among ops.
+func songPosts(ops []outboxOp) int {
+	n := 0
+	for _, op := range ops {
+		if op.Audio != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// lobbyRow is the lobby's one row of buttons for the game id with n
+// joined and its songs, and ▶️ (Start) once 2 have joined.
+func lobbyRow(id string, n, songs int) [][]addon.Button {
+	row := []addon.Button{
+		{Label: fmt.Sprintf("✅ %d", n), Data: "ready:" + id},
+		{Label: fmt.Sprintf("Songs: %d", songs), Data: "t1:" + id},
+	}
+	if n >= 2 {
+		row = append(row, addon.Button{Label: "▶️", Data: "start:" + id})
+	}
+	return [][]addon.Button{append(row, addon.Button{Label: "✖️", Data: "cancel:" + id})}
+}
+
+// buttonsOps are the buttons ops in the outbox after cursor, checked to be
+// for the lobby id in chat and to leave its text be, and the cursor after
+// them.
+func (c *client) buttonsOps(cursor, id string) ([][][]addon.Button, string) {
+	c.t.Helper()
+	rows, texts, next := c.buttonsOpsText(cursor, id)
+	for i, text := range texts {
+		if text != "" {
+			c.t.Errorf("buttons op %d with text %q", i, text)
+		}
+	}
+	return rows, next
+}
+
+// buttonsOpsText are the buttons ops in the outbox after cursor, checked
+// to be for the lobby id in chat: their rows, their texts, and the cursor
+// after them.
+func (c *client) buttonsOpsText(cursor, id string) ([][][]addon.Button, []string, string) {
+	c.t.Helper()
+	page := c.outbox(cursor)
+	var rows [][][]addon.Button
+	var texts []string
+	for _, op := range page.Ops {
+		if op.Op != "buttons" {
+			continue
+		}
+		if op.Chat != chat || op.Watch != id {
+			c.t.Errorf("buttons op %+v", op)
+		}
+		rows = append(rows, op.Buttons)
+		texts = append(texts, op.Text)
+	}
+	return rows, texts, page.Cursor
+}
+
+// The lobby's buttons are one row: ✅ with none joined, the songs
+// toggle and ✖️, no ▶️; only in a group and only where the
+// bot shows buttons. Its intro never says to react.
+func TestLobbyButtons(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if want := lobbyRow(id, 0, 2); !reflect.DeepEqual(r.Meta.Buttons, want) || r.Meta.OnPress != "song_press" {
+		t.Fatalf("buttons %+v, onPress %q", r.Meta.Buttons, r.Meta.OnPress)
+	}
+	if len(r.Meta.Buttons) != 1 || len(r.Meta.Buttons[0]) != 3 {
+		t.Errorf("rows %+v", r.Meta.Buttons)
+	}
+	w := words(r)
+	for _, want := range []string{"Press ✅ to join", "the starter presses ▶️ when everyone's in", "change the number of songs with Songs", "✖️ calls it off"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("intro without %q: %q", want, w)
+		}
+	}
+	for _, not := range []string{"React", "react", "+30s", "/song wait", "30 seconds after", "✋", "Start", "Cancel", "Ready", "clip length"} {
+		if strings.Contains(w, not) {
+			t.Errorf("intro with %q: %q", not, w)
+		}
+	}
+	if !r.Meta.Watch.Reactions {
+		t.Error("no reactions")
+	}
+	// The watch covers double the songs, chosen again at the lobby's end.
+	want := clk.Now().Add(lobbyMax + prepMax + 4*(30*time.Second+settle) + fetchSlack + watchSlack).Format(time.RFC3339)
+	if r.Meta.Watch.Until != want {
+		t.Errorf("until %s, want %s", r.Meta.Watch.Until, want)
+	}
+	dm := from(clk, "c_dm", alice)
+	dm.Group = false
+	if r := c.song("2", dm); r.Meta == nil || r.Meta.Buttons != nil || r.Meta.OnPress != "" {
+		t.Errorf("a DM has buttons: %+v", r.Meta)
+	}
+
+	clk2 := &fakeClock{now: clk.Now()}
+	d := newFakeDeezer(t)
+	c2 := connect(t, testServer(t, t.TempDir(), clk2, &syncBuffer{}, d.srv.URL))
+	c2.initializeWith(true, true)
+	r2 := c2.song("2", from(clk2, chat, alice))
+	c2.ready()
+	if r2.Meta == nil || r2.Meta.Buttons != nil || r2.Meta.OnPress != "" || !strings.Contains(words(r2), "begin now with /song start, wait 30s longer with /song wait") ||
+		!strings.Contains(words(r2), "React to this message with any emoji to join") || strings.Contains(words(r2), "Ready") {
+		t.Errorf("buttons without the capability: %+v %q", r2.Meta, words(r2))
+	}
+}
+
+// joined is who has joined the lobby in chat.
+func (c *client) joined() []string {
+	c.t.Helper()
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return slices.Clone(c.s.games[chat].Joined)
+}
+
+// ✅ (Ready): anyone's, the starter's too, and a toggle: a second press
+// leaves; each join, by a press or a reaction, and each leave, replaces the row with the new count, ▶️
+// in it from 2; no countdown starts the game; under an older lobby, after
+// the start and after the end, a press answers as the other buttons do.
+func TestPressReady(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 1 ready." {
+		t.Errorf("bob's press: %q", got)
+	}
+	rows, cur := c.buttonsOps("0", id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 1, 2)) {
+		t.Fatalf("after bob: %+v", rows)
+	}
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're out: 0 ready." { // ✅ toggles
+		t.Errorf("bob again: %q", got)
+	}
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 0, 2)) || len(c.joined()) != 0 {
+		t.Fatalf("after bob's unready: %+v %v", rows, c.joined())
+	}
+	if got := c.press("ready:"+id, from(clk, chat, bob)); got != "You're in: 1 ready." {
+		t.Errorf("bob a third time: %q", got)
+	}
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 1, 2)) {
+		t.Fatalf("after bob's ready again: %+v", rows)
+	}
+	c.react(false, from(clk, chat, bob)) // a reaction after it is no second join
+	if got := c.joined(); !slices.Equal(got, []string{bob}) {
+		t.Errorf("joined %v", got)
+	}
+	if got := c.press("ready:sother", from(clk, chat, alice)); got != gameOver {
+		t.Errorf("an older lobby's press: %q", got)
+	}
+	if rows, _ := c.buttonsOps(cur, id); len(rows) != 0 {
+		t.Errorf("ops without a change: %+v", rows)
+	}
+	clk.Advance(10 * time.Second)
+	if got := c.press("ready:"+id, from(clk, chat, alice)); got != "You're in: 2 ready." {
+		t.Errorf("alice's press: %q", got)
+	}
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 2, 2)) || len(rows[0]) != 1 {
+		t.Fatalf("after alice: %+v", rows)
+	}
+	c.s.mu.Lock()
+	data, _ := json.Marshal(c.s.games[chat])
+	c.s.mu.Unlock()
+	if !strings.Contains(string(data), `"joined":["`+bob+`","`+alice+`"]`) {
+		t.Errorf("not saved: %s", data)
+	}
+	// The starter may unready too: at 1, ▶️ is gone; a press brings it back.
+	if got := c.press("ready:"+id, from(clk, chat, alice)); got != "You're out: 1 ready." {
+		t.Errorf("alice's unready: %q", got)
+	}
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 1, 2)) {
+		t.Fatalf("after alice's unready: %+v", rows)
+	}
+	c.s.mu.Lock()
+	data, _ = json.Marshal(c.s.games[chat])
+	c.s.mu.Unlock()
+	if !strings.Contains(string(data), `"joined":["`+bob+`"]`) {
+		t.Errorf("unready not saved: %s", data)
+	}
+	if got := c.press("ready:"+id, from(clk, chat, alice)); got != "You're in: 2 ready." {
+		t.Errorf("alice's ready again: %q", got)
+	}
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 2, 2)) {
+		t.Fatalf("after alice's ready again: %+v", rows)
+	}
+	clk.Advance(lobbyMax - 11*time.Second) // no countdown
+	if p := c.outbox(cur); songPosts(p.Ops) != 0 || len(p.Ops) != 0 {
+		t.Fatalf("started by itself: %+v", p)
+	}
+	c.react(true, from(clk, chat, bob)) // bob leaves: no ▶️
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 1, 2)) {
+		t.Fatalf("after bob left: %+v", rows)
+	}
+	c.react(false, from(clk, chat, bob))
+	rows, cur = c.buttonsOps(cur, id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 2, 2)) {
+		t.Fatalf("after bob's reaction: %+v", rows)
+	}
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != startingNow {
+		t.Fatalf("start: %q", got)
+	}
+	page := c.outbox(cur)
+	if len(page.Ops) != 1 {
+		t.Fatalf("ops %+v", page)
+	}
+	checkSong(t, page.Ops[0], 1, 2)
+	c.s.mu.Lock()
+	if g := c.s.games[chat]; g.Lobby || !slices.Equal(g.Players, []string{alice, bob}) {
+		t.Errorf("game %+v", g)
+	}
+	c.s.mu.Unlock()
+	if got := c.press("ready:"+id, from(clk, chat, "u_carol")); got != alreadyBegun {
+		t.Errorf("after the start: %q", got)
+	}
+	c.song("end", from(clk, chat, alice))
+	for _, data := range []string{"ready:", "wait:", "t1:"} {
+		if got := c.press(data+id, from(clk, chat, "u_carol")); got != gameOver {
+			t.Errorf("%s after the end: %q", data, got)
+		}
+	}
+}
+
+// A lobby with buttons is called off lobbyMax after it opened, whoever
+// joined: with too few, as without buttons; with enough, as nobody
+// pressed ▶️.
+func TestButtonLobbyCallOff(t *testing.T) {
+	for _, tc := range []struct {
+		joined []string
+		why    string
+	}{
+		{[]string{bob}, "Not enough players joined, so the song quiz is off."},
+		{[]string{bob, alice}, noStartText},
+	} {
+		clk, c, _, _, r := buttonLobby(t, false)
+		id := r.Meta.Watch.ID
+		for _, u := range tc.joined {
+			c.press("ready:"+id, from(clk, chat, u))
+		}
+		_, cur := c.buttonsOps("0", id)
+		clk.Advance(lobbyMax - time.Second)
+		if p := c.outbox(cur); len(p.Ops) != 0 {
+			t.Fatalf("ops %+v", p)
+		}
+		clk.Advance(time.Second)
+		p := c.outbox(cur)
+		if len(p.Ops) != 2 || p.Ops[0].Text != tc.why || p.Ops[1].Op != "unwatch" || p.Ops[1].Watch != id {
+			t.Fatalf("%v: ops %+v", tc.joined, p)
+		}
+		c.s.mu.Lock()
+		if c.s.games[chat] != nil {
+			t.Error("the game goes on")
+		}
+		c.s.mu.Unlock()
+		c.close()
+	}
+}
+
+// game is chat's game, copied.
+func (c *client) game() game {
+	c.t.Helper()
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	g := c.s.games[chat]
+	if g == nil {
+		c.t.Fatal("no game")
+	}
+	return *g
+}
+
+// clipLen is how long an MP3 clip plays.
+func clipLen(t *testing.T, data string) time.Duration {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total time.Duration
+	for _, f := range frames(b) {
+		total += f.dur
+	}
+	return total
+}
+
+// The songs toggle: the starter's only; it flips between what the lobby
+// opened with and double it, replacing the row and saving; songs chosen
+// for fewer are chosen again; the game that starts plays what it shows,
+// with the clip length /song gave. An older lobby's clip toggle is gone.
+func TestPressToggles(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if got := c.press("t1:"+id, from(clk, chat, bob)); got != notStarter {
+		t.Errorf("bob's t1: %q", got)
+	}
+	for _, who := range []string{alice, bob} {
+		if got := c.press("t2:"+id, from(clk, chat, who)); got != buttonGone {
+			t.Errorf("%s's t2: %q", who, got)
+		}
+	}
+	if rows, _ := c.buttonsOps("0", id); len(rows) != 0 {
+		t.Errorf("ops after bob's: %+v", rows)
+	}
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Songs: 4" {
+		t.Errorf("t1: %q", got)
+	}
+	c.ready()
+	if g := c.game(); g.Asked != 4 || g.Count != 4 || g.Gathered != 4 || g.Preparing {
+		t.Errorf("4 songs: %+v", g)
+	}
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Songs: 2" {
+		t.Errorf("t1 back: %q", got)
+	}
+	if g := c.game(); g.Asked != 2 || g.Count != 2 || g.Gathered != 4 || g.Preparing { // the 4 chosen do
+		t.Errorf("back to 2: %+v", g)
+	}
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Songs: 4" {
+		t.Errorf("t1 again: %q", got)
+	}
+	if g := c.game(); g.Count != 4 || g.Preparing {
+		t.Errorf("4 again: %+v", g)
+	}
+	if g := c.game(); g.Clip != 5*time.Second || g.Asked != 4 {
+		t.Errorf("after t2: %+v", g)
+	}
+	rows, texts, cur := c.buttonsOpsText("0", id)
+	want := [][][]addon.Button{lobbyRow(id, 0, 4), lobbyRow(id, 0, 2), lobbyRow(id, 0, 4)}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("rows %+v", rows)
+	}
+	// Each toggle rewrites the intro for the songs it shows.
+	for i, n := range []int{4, 2, 4} {
+		if i >= len(texts) {
+			break
+		}
+		if want := fmt.Sprintf(" · %d songs, ", n); !strings.Contains(texts[i], want) || !strings.Contains(texts[i], "Press ✅ to join") {
+			t.Errorf("text %d without %q: %q", i, want, texts[i])
+		}
+	}
+	if !strings.Contains(words(r), " · 2 songs, ") {
+		t.Errorf("intro %q", words(r))
+	}
+	c.s.mu.Lock()
+	data, _ := json.Marshal(c.s.games[chat])
+	c.s.mu.Unlock()
+	if !strings.Contains(string(data), `"asked":4`) || !strings.Contains(string(data), `"clip":5000000000`) {
+		t.Errorf("not saved: %s", data)
+	}
+	c.press("ready:"+id, from(clk, chat, bob))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != startingNow {
+		t.Fatalf("start: %q", got)
+	}
+	page := c.outbox(cur)
+	var song *outboxOp
+	for i := range page.Ops {
+		if page.Ops[i].Audio != nil {
+			song = &page.Ops[i]
+		}
+	}
+	if song == nil || song.Text != songText(&game{Count: 4}) {
+		t.Fatalf("ops %+v", page)
+	}
+	if d := clipLen(t, song.Audio.Data); d < 5*time.Second || d > 5*time.Second+30*time.Millisecond {
+		t.Errorf("a clip of %s", d)
+	}
+}
+
+// The toggle stops at the game's limit: double, or the limit if less; at
+// the limit already, it has one mode, and a press changes nothing. The
+// clip length stays what /song gave, up to 30s.
+func TestPressTogglesCap(t *testing.T) {
+	for _, tc := range []struct {
+		args       string
+		t1         string // the pop-up
+		songs, max int
+		clip       time.Duration
+	}{
+		{"8 20s", "Songs: 10", 8, maxSongs, 20 * time.Second},
+		{"10 30s", atMost, 10, 10, maxClip},
+	} {
+		clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+		d := newFakeDeezer(t)
+		c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+		c.initializeButtons()
+		r := c.song(tc.args, from(clk, chat, alice))
+		c.ready()
+		id := r.Meta.Watch.ID
+		if got := c.press("t1:"+id, from(clk, chat, alice)); got != tc.t1 {
+			t.Errorf("%s: t1 %q", tc.args, got)
+		}
+		if got := c.press("t2:"+id, from(clk, chat, alice)); got != buttonGone {
+			t.Errorf("%s: t2 %q", tc.args, got)
+		}
+		c.ready()
+		g := c.game()
+		if g.Asked != tc.max || g.Clip != tc.clip {
+			t.Errorf("%s: %d songs, %s clips", tc.args, g.Asked, g.Clip)
+		}
+		rows, _, _ := c.buttonsOpsText("0", id)
+		if tc.t1 == atMost && len(rows) != 0 {
+			t.Errorf("%s: ops %+v", tc.args, rows)
+		}
+		c.press("t1:"+id, from(clk, chat, alice))
+		if g := c.game(); g.Asked != tc.songs {
+			t.Errorf("%s: back to %d songs", tc.args, g.Asked)
+		}
+		c.ready()
+		c.close()
+	}
+}
+
+// A toggle while the songs are still chosen chooses them again, for what
+// it shows; the choosing it stopped changes nothing.
+func TestPressTogglePreparing(t *testing.T) {
+	clk, c, d, logs, r := buttonLobby(t, true)
+	id := r.Meta.Watch.ID
+	d.asked(t)
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Songs: 4" {
+		t.Fatalf("t1: %q", got)
+	}
+	d.release()
+	c.ready()
+	if g := c.game(); g.Preparing || g.Count != 4 || g.Gathered != 4 || len(g.Songs) != 1 {
+		t.Errorf("game %+v", g)
+	}
+	if strings.Contains(logs.String(), "no songs") {
+		t.Errorf("called off: %s", logs)
+	}
+}
+
+// A run that reaches its deadline just as a toggle chooses the songs again
+// leaves the new run alone.
+func TestToggleAtDeadline(t *testing.T) {
+	clk, c, d, logs, r := buttonLobby(t, true)
+	id := r.Meta.Watch.ID
+	d.asked(t)
+	c.s.mu.Lock()
+	run, g := c.s.gathering[id], c.s.games[chat]
+	src, clip := g.source(), g.Clip
+	c.s.mu.Unlock()
+	if got := c.press("t1:"+id, from(clk, chat, alice)); got != "Songs: 4" {
+		t.Fatalf("t1: %q", got)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	c.s.gathered(ctx, run, chat, id, src, 2, clip) // the old run, waking at its deadline
+	c.s.mu.Lock()
+	_, running := c.s.gathering[id]
+	c.s.mu.Unlock()
+	if g := c.game(); !g.Preparing || g.Asked != 4 || !running {
+		t.Fatalf("game %+v, running %v", g, running)
+	}
+	if strings.Contains(logs.String(), "no songs") {
+		t.Fatalf("called off: %s", logs)
+	}
+	d.release()
+	c.ready()
+	if g := c.game(); g.Preparing || g.Count != 4 || g.Gathered != 4 {
+		t.Errorf("game %+v", g)
+	}
+}
+
+// ✅ presses racing ▶️ start the game once, with every join
+// made before it among its players.
+func TestPressReadyRaces(t *testing.T) {
+	for range 20 {
+		clk, c, _, logs, r := buttonLobby(t, false)
+		id := r.Meta.Watch.ID
+		c.press("ready:"+id, from(clk, chat, alice))
+		c.press("ready:"+id, from(clk, chat, bob))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); c.press("start:"+id, from(clk, chat, alice)) }()
+		got := c.press("ready:"+id, from(clk, chat, "u_carol"))
+		wg.Wait()
+		if got != "You're in: 3 ready." && got != alreadyBegun {
+			t.Errorf("press %q", got)
+		}
+		if p := c.outbox("0"); songPosts(p.Ops) != 1 {
+			t.Fatalf("song posts %+v", p)
+		}
+		if n := strings.Count(logs.String(), "began:"); n != 1 {
+			t.Fatalf("began %d times", n)
+		}
+		c.s.mu.Lock()
+		g := c.s.games[chat]
+		if want := len(g.Joined); g.Lobby || len(g.Players) != want || (got == alreadyBegun) == slices.Contains(g.Players, "u_carol") {
+			t.Errorf("game %+v after %q", g, got)
+		}
+		c.s.mu.Unlock()
+		c.close()
+	}
+}
+
+// ▶️ (Start): the starter's only; their press is their join; with too few
+// it waits; with enough the game starts at once; after it, and under an
+// older lobby, a press does nothing.
+func TestPressStart(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if got := c.press("start:"+id, from(clk, chat, bob)); got != notStarter {
+		t.Errorf("bob's press: %q", got)
+	}
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != needReady {
+		t.Errorf("alone: %q", got)
+	}
+	if got := c.joined(); !slices.Equal(got, []string{alice}) {
+		t.Errorf("joined %v", got)
+	}
+	rows, cur := c.buttonsOps("0", id)
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], lobbyRow(id, 1, 2)) {
+		t.Fatalf("after alice's start: %+v", rows)
+	}
+	if got := c.press("start:sother", from(clk, chat, alice)); got != gameOver {
+		t.Errorf("an older lobby's press: %q", got)
+	}
+	c.react(false, from(clk, chat, bob))
+	_, cur = c.buttonsOps(cur, id)
+	clk.Advance(5 * time.Second)
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != startingNow {
+		t.Errorf("with 2: %q", got)
+	}
+	page := c.outbox(cur)
+	if len(page.Ops) != 1 {
+		t.Fatalf("ops %+v", page)
+	}
+	checkSong(t, page.Ops[0], 1, 2)
+	c.s.mu.Lock()
+	if g := c.s.games[chat]; g.Lobby || !slices.Equal(g.Players, []string{alice, bob}) || !g.Started.Equal(clk.Now()) {
+		t.Errorf("game %+v", g)
+	}
+	c.s.mu.Unlock()
+	for _, data := range []string{"start:", "cancel:", "wait:", "t1:"} {
+		if got := c.press(data+id, from(clk, chat, alice)); got != alreadyBegun {
+			t.Errorf("%s after the start: %q", data, got)
+		}
+	}
+	clk.Advance(lobbyWait) // the lobby's timer doesn't start it again
+	if p := c.outbox(page.Cursor); songPosts(p.Ops) != 0 {
+		t.Errorf("started twice: %+v", p)
+	}
+	c.song("end", from(clk, chat, alice))
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != gameOver {
+		t.Errorf("after the end: %q", got)
+	}
+}
+
+// Typed, /song start does what ▶️ does, in the buttons' words; /song
+// wait says there's no countdown.
+func TestTypedButtonLobby(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if got := words(c.song("start", from(clk, chat, alice))); got != needReady {
+		t.Errorf("alone: %q", got)
+	}
+	if got := words(c.song("wait", from(clk, chat, alice))); got != noCountdown {
+		t.Errorf("wait: %q", got)
+	}
+	if got := c.press("wait:"+id, from(clk, chat, alice)); got != noCountdown {
+		t.Errorf("an old lobby's wait: %q", got)
+	}
+	c.press("ready:"+id, from(clk, chat, bob))
+	rows, cur := c.buttonsOps("0", id)
+	if !reflect.DeepEqual(rows, [][][]addon.Button{lobbyRow(id, 1, 2), lobbyRow(id, 2, 2)}) {
+		t.Errorf("rows %+v", rows)
+	}
+	if got := words(c.song("start", from(clk, chat, alice))); got != startingNow {
+		t.Errorf("start: %q", got)
+	}
+	if p := c.outbox(cur); songPosts(p.Ops) != 1 {
+		t.Fatalf("ops %+v", p)
+	}
+}
+
+// ▶️ while the songs are still chosen starts the game as the timer
+// would: a post says they are being made ready.
+func TestPressStartPreparing(t *testing.T) {
+	clk, c, d, _, r := buttonLobby(t, true)
+	d.asked(t)
+	c.react(false, from(clk, chat, alice))
+	c.react(false, from(clk, chat, bob))
+	_, cur := c.buttonsOps("0", r.Meta.Watch.ID)
+	if got := c.press("start:"+r.Meta.Watch.ID, from(clk, chat, alice)); got != startingNow {
+		t.Fatalf("press %q", got)
+	}
+	page := c.outbox(cur)
+	if len(page.Ops) != 1 || page.Ops[0].Text != gettingReady {
+		t.Fatalf("ops %+v", page)
+	}
+	d.release()
+	waitFor(t, c.s, "song 1", func() bool { g := c.s.games[chat]; return g != nil && g.Post != "" })
+	if p := c.outbox(page.Cursor); len(p.Ops) != 1 {
+		t.Fatalf("ops %+v", p)
+	} else {
+		checkSong(t, p.Ops[0], 1, 2)
+	}
+}
+
+// ✖️ (Cancel): the starter's only; it calls the lobby off as /song stop
+// does, saying so in the chat.
+func TestPressCancel(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	id := r.Meta.Watch.ID
+	if got := c.press("cancel:"+id, from(clk, chat, bob)); got != notStarter {
+		t.Errorf("bob's press: %q", got)
+	}
+	if got := c.press("cancel:"+id, from(clk, chat, alice)); got != cancelled {
+		t.Errorf("press %q", got)
+	}
+	page := c.outbox("0")
+	if len(page.Ops) != 3 || page.Ops[0].Op != "buttons" || page.Ops[0].Watch != id ||
+		!reflect.DeepEqual(page.Ops[0].Buttons, [][]addon.Button{{{Label: "✖️", Data: "cancel:" + id, Style: addon.ButtonDanger}}}) ||
+		page.Ops[1].Text != lobbyOff || page.Ops[2].Op != "unwatch" || page.Ops[2].Watch != id {
+		t.Fatalf("ops %+v", page)
+	}
+	c.s.mu.Lock()
+	if c.s.games[chat] != nil {
+		t.Error("the game goes on")
+	}
+	c.s.mu.Unlock()
+	if got := c.press("start:"+id, from(clk, chat, alice)); got != gameOver {
+		t.Errorf("after the cancel: %q", got)
+	}
+	clk.Advance(lobbyMax)
+	if p := c.outbox(page.Cursor); len(p.Ops) != 0 {
+		t.Errorf("after the cancel %+v", p)
+	}
+}
+
+// signalLobby is a server whose bot shows no buttons, with a lobby opened
+// by alice in chat, its songs chosen; it returns the intro too.
+func signalLobby(t *testing.T) (*fakeClock, *client, toolResult) {
+	t.Helper()
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	d := newFakeDeezer(t)
+	c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+	c.initializeWith(true, true)
+	r := c.song("2", from(clk, chat, alice))
+	c.ready()
+	return clk, c, r
+}
+
+// Without buttons, /song wait (or an older lobby's ⏱ +30s): the starter's
+// only; each adds 30s, which later joins keep; never past the call-off;
+// it is saved.
+func TestPressWait(t *testing.T) {
+	clk, c, r := signalLobby(t)
+	id := r.Meta.Watch.ID
+	if got := c.press("wait:"+id, from(clk, chat, bob)); got != notStarter {
+		t.Errorf("bob's press: %q", got)
+	}
+	c.react(false, from(clk, chat, alice))
+	c.react(false, from(clk, chat, bob)) // armed for lobbyWait from now
+	if got := c.press("wait:"+id, from(clk, chat, alice)); got != waitLonger {
+		t.Errorf("press %q", got)
+	}
+	if got := words(c.song("wait", from(clk, chat, alice))); got != waitLonger {
+		t.Errorf("typed %q", got)
+	}
+	clk.Advance(lobbyWait + 50*time.Second)
+	c.react(false, from(clk, chat, "u_carol")) // a later join keeps the extra minute
+	clk.Advance(lobbyWait + 59*time.Second)
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Fatalf("started before its wait: %+v", p)
+	}
+	c.s.mu.Lock()
+	data, _ := json.Marshal(c.s.games[chat])
+	c.s.mu.Unlock()
+	if !strings.Contains(string(data), `"extra":60000000000`) {
+		t.Errorf("not saved: %s", data)
+	}
+	clk.Advance(time.Second)
+	if p := c.outbox("0"); len(p.Ops) != 1 {
+		t.Fatalf("ops %+v", p)
+	}
+}
+
+// /song wait stops at the lobby's call-off.
+func TestPressWaitCap(t *testing.T) {
+	clk, c, _ := signalLobby(t)
+	start := clk.Now()
+	c.react(false, from(clk, chat, alice))
+	c.react(false, from(clk, chat, bob))
+	got, n := "", 0
+	for ; n < 100; n++ {
+		if got = words(c.song("wait", from(clk, chat, alice))); got != waitLonger {
+			break
+		}
+	}
+	if got != noLonger || n != int((lobbyMax-lobbyWait)/waitStep) {
+		t.Fatalf("after %d: %q", n, got)
+	}
+	if got := words(c.song("wait", from(clk, chat, alice))); got != noLonger {
+		t.Errorf("again: %q", got)
+	}
+	c.s.mu.Lock()
+	at := startAt(c.s.games[chat])
+	c.s.mu.Unlock()
+	if !at.Equal(start.Add(lobbyMax)) {
+		t.Errorf("starts at %v, want %v", at, start.Add(lobbyMax))
+	}
+	clk.Advance(lobbyMax - time.Second)
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Fatalf("ops %+v", p)
+	}
+	clk.Advance(time.Second)
+	if p := c.outbox("0"); songPosts(p.Ops) != 1 {
+		t.Fatalf("ops %+v", p)
+	}
+}
+
+// The typed /song start, /song wait and /song stop do what the buttons
+// do, with the same rules, where the network has no buttons.
+func TestTypedLobby(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	d := newFakeDeezer(t)
+	c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+	c.initializeWith(true, true)
+	if got := words(c.song("start", from(clk, chat, alice))); got != noGame {
+		t.Errorf("no game: %q", got)
+	}
+	r := c.song("2", from(clk, chat, alice))
+	c.ready()
+	if r.Meta.Buttons != nil {
+		t.Errorf("buttons on Signal: %+v", r.Meta.Buttons)
+	}
+	for _, cmd := range []string{"start", "wait"} {
+		if got := words(c.song(cmd, from(clk, chat, bob))); got != notStarter {
+			t.Errorf("bob's %s: %q", cmd, got)
+		}
+	}
+	if got := words(c.song("stop", from(clk, chat, bob))); got != "Only the player who started this song quiz can end it." {
+		t.Errorf("bob's stop: %q", got)
+	}
+	if got := words(c.song("start", from(clk, chat, alice))); got != needPlayers {
+		t.Errorf("alone: %q", got)
+	}
+	c.react(false, from(clk, chat, bob))
+	if got := words(c.song("wait", from(clk, chat, alice))); got != waitLonger {
+		t.Errorf("wait: %q", got)
+	}
+	clk.Advance(lobbyWait)
+	if p := c.outbox("0"); len(p.Ops) != 0 {
+		t.Fatalf("didn't wait: %+v", p)
+	}
+	if got := words(c.song("START", from(clk, chat, alice))); got != startingNow {
+		t.Errorf("start: %q", got)
+	}
+	if p := c.outbox("0"); songPosts(p.Ops) != 1 {
+		t.Fatalf("ops %+v", p)
+	}
+	for _, cmd := range []string{"start", "wait"} {
+		if got := words(c.song(cmd, from(clk, chat, alice))); got != alreadyBegun {
+			t.Errorf("%s after the start: %q", cmd, got)
+		}
+	}
+	c.song("end", from(clk, chat, alice))
+
+	c.song("2", from(clk, chat, alice))
+	c.ready()
+	if got := words(c.song("stop", from(clk, chat, alice))); got != lobbyOff {
+		t.Errorf("stop: %q", got)
+	}
+}
+
+// Without buttons, /song start and the lobby's timer at once start the
+// game once.
+func TestPressRacesTimer(t *testing.T) {
+	for range 20 {
+		clk, c, _ := signalLobby(t)
+		c.react(false, from(clk, chat, alice))
+		c.react(false, from(clk, chat, bob))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); clk.Advance(lobbyWait) }()
+		got := words(c.song("start", from(clk, chat, alice)))
+		wg.Wait()
+		if got != startingNow && got != alreadyBegun {
+			t.Errorf("start %q", got)
+		}
+		if p := c.outbox("0"); songPosts(p.Ops) != 1 {
+			t.Fatalf("song posts %+v", p)
+		}
+		c.close()
+	}
+}
+
+// /song in the lobby says the game is waiting for players, not on a song,
+// in the words of the network: press ✅, or react.
+func TestLobbyBusy(t *testing.T) {
+	clk, c, _, _, r := buttonLobby(t, false)
+	if got := words(c.song("", from(clk, chat, bob))); got != readyBusyText || strings.Contains(got, "react") {
+		t.Errorf("in the lobby: %q", got)
+	}
+	c.press("ready:"+r.Meta.Watch.ID, from(clk, chat, bob))
+	c.press("start:"+r.Meta.Watch.ID, from(clk, chat, alice))
+	if got := words(c.song("", from(clk, chat, bob))); got != "A song quiz is on: song 1 of 2." {
+		t.Errorf("after it: %q", got)
+	}
+	clk2, c2, _ := signalLobby(t)
+	if got := words(c2.song("", from(clk2, chat, bob))); got != lobbyBusyText {
+		t.Errorf("without buttons: %q", got)
+	}
+}
+
+// On a bot on two networks whose Telegram shows buttons, a Signal group's
+// lobby is one for reactions: its chat shows none.
+func TestNoButtonsChat(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+	d := newFakeDeezer(t)
+	c := connect(t, testServer(t, t.TempDir(), clk, &syncBuffer{}, d.srv.URL))
+	c.initializeButtons()
+	ctx := from(clk, chat, alice)
+	ctx.Network, ctx.Buttons = "signal", false
+	r := c.song("2", ctx)
+	if r.Meta == nil || r.Meta.Buttons != nil || r.Meta.OnPress != "" || !r.Meta.Watch.Reactions || !strings.Contains(words(r), "React to this message") {
+		t.Fatalf("a Signal lobby: %q, %+v", words(r), r.Meta)
+	}
+}
+
+// /song games reads the model's reply robustly: a reply of ids alone
+// names no games, so the songs are chosen by script; junk, ids without a
+// game and repeats are passed over; a game's name must be whole words of
+// the title or artist, so a tiny one doesn't match any title.
+func TestGamesReplies(t *testing.T) {
+	for _, tc := range []struct {
+		reply, log string
+		want       []int64
+	}{
+		{`{"english":[<Halo Theme>,<Sweden>,<Minecraft (Main Theme)>,<Song of Storms>]}`, "by script instead: no games named", []int64{301, 302, 303, 304}},
+		{`{"english":["x",{"id":<Halo Theme>,"game":"Halo"},{"id":<Minecraft (Main Theme)>},{"id":<Halo Theme>},{"id":<Song of Storms>,"game":""},7,null]}`, "named after their game: 1 of 4", []int64{301}},
+		{`{"english":[{"id":<Halo Theme>,"game":"Ha"},{"id":<Sweden>,"game":"S"},{"id":<Minecraft (Main Theme)>,"game":"Mine"}]}`, "named after their game: 0 of 4", nil},
+		{`not JSON`, "by script instead: no usable reply", []int64{301, 302, 303, 304}},
+	} {
+		clk := &fakeClock{now: time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)}
+		logs := &syncBuffer{}
+		d := newFakeDeezer(t)
+		d.mu.Lock()
+		d.charts["pl4380597982"] = gameTracks
+		d.mu.Unlock()
+		c := connect(t, testServer(t, t.TempDir(), clk, logs, d.srv.URL))
+		var tokens int
+		c.judge = func(params json.RawMessage) string {
+			var p struct {
+				MaxTokens int `json:"maxTokens"`
+				sampleRequest
+			}
+			json.Unmarshal(params, &p)
+			tokens = p.MaxTokens
+			var items []struct {
+				ID    int    `json:"id"`
+				Title string `json:"title"`
+			}
+			json.Unmarshal([]byte(p.Messages[0].Content.Text), &items)
+			reply := tc.reply // the songs are shuffled: their ids by title
+			for _, it := range items {
+				reply = strings.ReplaceAll(reply, "<"+it.Title+">", strconv.Itoa(it.ID))
+			}
+			return reply
+		}
+		caps := map[string]any{"experimental": map[string]any{vendor + "addon": map[string]any{"version": 1, "watchReplies": true}}, "sampling": map[string]any{}}
+		c.result("initialize", map[string]any{"protocolVersion": protocolVersion, "capabilities": caps}, new(initializeResult))
+		c.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		c.result("resources/subscribe", uriParams{outboxURI}, new(struct{}))
+		dm := from(clk, chat, alice)
+		dm.Group = false
+		c.song("games 2", dm)
+		waitFor(t, c.s, "the songs chosen for "+tc.reply, func() bool {
+			g := c.s.games[chat]
+			return strings.Contains(logs.String(), tc.log) && (g == nil || g.Post != "")
+		})
+		c.s.mu.Lock()
+		var got []int64
+		if g := c.s.games[chat]; g != nil {
+			for _, s := range append(slices.Clone(g.Songs), g.Pool...) {
+				got = append(got, s.ID)
+				if wantGame := tc.log == "named after their game: 1 of 4"; (s.Game != "") != wantGame {
+					t.Errorf("%s: %s has game %q", tc.reply, s.Title, s.Game)
+				}
+			}
+		}
+		c.s.mu.Unlock()
+		if len(got) == 0 != (len(tc.want) == 0) || slices.ContainsFunc(got, func(id int64) bool { return !slices.Contains(tc.want, id) }) { // the first may be dropped, if its clip fails
+			t.Errorf("%s: songs %v, want %v", tc.reply, got, tc.want)
+		}
+		if tokens < judgeTokens {
+			t.Errorf("%s: max tokens %d", tc.reply, tokens)
+		}
 	}
 }
