@@ -52,6 +52,18 @@ You need signalbot at `c755fc7` (branch `claude/mcp-addons-geoguess`, or main on
    CGO_ENABLED=0 go build -ldflags='-s -w' -o /tmp/songs . && sudo install -D -m 755 /tmp/songs /opt/signalbot-addons/songs
    ```
 
+   Or skip building: download the nightly build of `main` (untested; each
+   one replaces the last at
+   [releases/tag/nightly](https://github.com/robdevops/SongGuess/releases/tag/nightly),
+   Linux amd64 and arm64):
+
+   ```
+   curl -fsSLO https://github.com/robdevops/SongGuess/releases/download/nightly/songs-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/robdevops/SongGuess/releases/download/nightly/SHA256SUMS
+   sha256sum -c --ignore-missing SHA256SUMS
+   tar -xzf songs-linux-amd64.tar.gz && sudo install -D -m 755 songs-linux-amd64/songs /opt/signalbot-addons/songs
+   ```
+
 2. **Add it to the MCP servers file** (`MCP_CONFIG`). It must be called
    `songs`. `chats: ["all"]` plays in every group; list group IDs to
    limit it, and add `"dms": true` to play in DMs too. `react` is for
