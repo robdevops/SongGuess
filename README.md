@@ -68,6 +68,22 @@ By default the songs are sung mainly in English, as the bot's model judges.
 
 You need signalbot at `f6a3c5c` (branch `claude/busy-maxwell-jo5ojy`, or main once it's merged) or newer (for the lobby's buttons and their updates; `c755fc7` or newer for the ⏰ reaction to its own post), and Go 1.27 or newer.
 
+**The quick way**, with signalbot `29bba8b` or newer, on Linux amd64 or arm64:
+
+```
+sudo signalbot addon install songs
+```
+
+That downloads the nightly build of `main`, checks it against the release's
+`SHA256SUMS`, puts it in `/opt/signalbot-addons`, and writes the server
+in step 2, enabled, to `/etc/signalbot/mcp.d/songs.json`. Point
+`MCP_CONFIG` at `/etc/signalbot/mcp.d` in signalbot's environment file
+(`/etc/signalbot.env`), restart signalbot, and send `/song`.
+`sudo signalbot addon disable songs` turns it off, and `enable` on again; see
+[Installing an addon](https://github.com/robdevops/signalbot/blob/main/docs/FILES_LINKS_TOOLS_MCP.md#installing-an-addon).
+
+Or by hand:
+
 1. **Build it:**
 
    ```
@@ -108,6 +124,9 @@ You need signalbot at `f6a3c5c` (branch `claude/busy-maxwell-jo5ojy`, or main on
      }
    }
    ```
+
+   With `MCP_CONFIG` a directory, such as `/etc/signalbot/mcp.d`, put it
+   in a file of its own there, `songs.json`, as `{"mcpServers": {…}}`.
 
 3. **Restart signalbot** and type `/song` in the group.
 
