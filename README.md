@@ -98,10 +98,10 @@ Or by hand:
    Linux amd64 and arm64):
 
    ```
-   curl -fsSLO https://github.com/robdevops/SongGuess/releases/download/nightly/songs-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/robdevops/SongGuess/releases/download/nightly/songs-addon-linux-amd64.tar.gz
    curl -fsSLO https://github.com/robdevops/SongGuess/releases/download/nightly/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS
-   tar -xzf songs-linux-amd64.tar.gz && sudo install -D -m 755 songs-linux-amd64/songs /opt/signalbot-addons/songs
+   tar -xzf songs-addon-linux-amd64.tar.gz && sudo install -D -m 755 songs-addon-linux-amd64/songs /opt/signalbot-addons/songs
    ```
 
 2. **Add it to the MCP servers file** (`MCP_CONFIG`). It must be called
